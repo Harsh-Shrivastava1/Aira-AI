@@ -4,10 +4,13 @@ import {
   selectBestVoice,
   chunkSpeechText,
   classifyMicrophoneInput,
+  evaluateInterruptionCandidate,
+  createInterruptionCandidateState,
   checkMicrophoneHealth,
   isEchoTranscript,
   airaVoiceDebug,
 } from "../services/voiceService.js";
+import { createAudioMonitor } from "../services/audioMonitor.js";
 
 let globalRecognitionInstanceCount = 0;
 
@@ -82,12 +85,52 @@ export function useVoice(onUserSpeak, onInterrupt) {
 
   // Active Speech & Echo Tracking
   const activeSpeechChunkRef = useRef("");
-  const recentSpokenChunksRef = useRef([]);
+  const recentSpokenChunksRef = useRef([]); // Array<{ text: string, ts: number }>
   const chunkStartTimeRef = useRef(0);
+  const chunkAudioStartedRef = useRef(false);
   const lastSpokenTextRef = useRef("");
   const isSpeakingRef = useRef(false);
   const ttsFinishedTimestampRef = useRef(0);
   const clearMicBufferRef = useRef(null);
+
+  // Full-duplex AEC & Interruption Confirmation Tracking
+  const audioMonitorRef = useRef(null);
+  const interruptionCandidateRef = useRef(createInterruptionCandidateState());
+  const interruptedSessionIdRef = useRef(-1);
+  const interruptedUtteranceUntilRef = useRef(0);
+  const drainCheckIntervalRef = useRef(null);
+  const drainCheckTimeoutRef = useRef(null);
+  const audioConflictRetriedRef = useRef(false);
+
+  const getRecentChunkTexts = useCallback((now = Date.now()) => {
+    const maxAge = VOICE_CONFIG.interruption?.echoBufferMaxAgeMs || 12000;
+    const entries = recentSpokenChunksRef.current.filter(
+      (entry) => entry && entry.text && now - entry.ts <= maxAge
+    );
+    recentSpokenChunksRef.current = entries;
+    return entries.map((entry) => entry.text);
+  }, []);
+
+  const clearDrainTimers = useCallback(() => {
+    if (drainCheckIntervalRef.current) {
+      clearInterval(drainCheckIntervalRef.current);
+      drainCheckIntervalRef.current = null;
+    }
+    if (drainCheckTimeoutRef.current) {
+      clearTimeout(drainCheckTimeoutRef.current);
+      drainCheckTimeoutRef.current = null;
+    }
+  }, []);
+
+  const resetInterruptionCandidate = useCallback(() => {
+    const c = interruptionCandidateRef.current;
+    c.firstSeenAt = 0;
+    c.lastSeenAt = 0;
+    c.firstText = "";
+    c.lastText = "";
+    c.hitCount = 0;
+    audioMonitorRef.current?.setFreezeEchoBaseline(false);
+  }, []);
 
   // Callback refs to avoid stale closures
   const onUserSpeakRef = useRef(onUserSpeak);
@@ -135,20 +178,31 @@ export function useVoice(onUserSpeak, onInterrupt) {
   }, []);
 
   // Stop active speech synthesis and flush chunk queue
-  const cancelActiveSpeech = useCallback(() => {
-    currentSpeechSessionId.current += 1; // Invalidate active speech chunk queue
-    activeSpeechChunkRef.current = "";
-    isSpeakingRef.current = false;
-    ttsFinishedTimestampRef.current = Date.now();
-    if (clearMicBufferRef.current) {
-      clearMicBufferRef.current();
-    }
-    if (synthRef.current) {
-      try {
-        synthRef.current.cancel();
-      } catch (_) {}
-    }
-  }, []);
+  const cancelActiveSpeech = useCallback(
+    ({ preserveMicBuffer = false } = {}) => {
+      clearDrainTimers();
+      currentSpeechSessionId.current += 1; // Invalidate active speech chunk queue
+      activeSpeechChunkRef.current = "";
+      isSpeakingRef.current = false;
+      chunkAudioStartedRef.current = false;
+      ttsFinishedTimestampRef.current = Date.now();
+      audioMonitorRef.current?.setSpeakingState(false);
+      resetInterruptionCandidate();
+
+      // Never wipe accumulated transcript when cancelling due to an active user interruption
+      const isActiveInterruption =
+        preserveMicBuffer || Date.now() < interruptedUtteranceUntilRef.current;
+      if (!isActiveInterruption && clearMicBufferRef.current) {
+        clearMicBufferRef.current();
+      }
+      if (synthRef.current) {
+        try {
+          synthRef.current.cancel();
+        } catch (_) {}
+      }
+    },
+    [clearDrainTimers, resetInterruptionCandidate]
+  );
 
   const startRecognitionRef = useRef(null);
   const scheduleRestartRef = useRef(null);
@@ -346,6 +400,7 @@ export function useVoice(onUserSpeak, onInterrupt) {
       interimDebounceTimer = null;
       const cleaned = transcriptText.trim();
       accumulatedTranscript = "";
+      interruptedUtteranceUntilRef.current = 0;
 
       airaVoiceDebug("17. finalizeTranscript()", { transcriptText, cleaned });
 
@@ -387,8 +442,9 @@ export function useVoice(onUserSpeak, onInterrupt) {
         console.log(`[AIRA Voice] Voice Command Executed: ${matchedCommand}`);
 
         if (matchedCommand === "STOP" || matchedCommand === "WAIT") {
+          const alreadyInterrupted = voiceLifecycleStateRef.current === "interrupted";
           cancelActiveSpeech();
-          if (onInterruptRef.current) onInterruptRef.current();
+          if (!alreadyInterrupted && onInterruptRef.current) onInterruptRef.current();
           transitionState("listening");
           scheduleRestart(100, "voiceCommandStopWait");
           return;
@@ -492,7 +548,7 @@ export function useVoice(onUserSpeak, onInterrupt) {
       if (
         voiceLifecycleStateRef.current !== "thinking" &&
         voiceLifecycleStateRef.current !== "speaking" &&
-        voiceLifecycleStateRef.current !== "stopping"
+        voiceLifecycleStateRef.current !== "interrupted"
       ) {
         transitionState("listening");
       }
@@ -536,50 +592,102 @@ export function useVoice(onUserSpeak, onInterrupt) {
       });
       if (!heardWords) return;
 
-      // â”€â”€ CASE: AIRA is actively speaking â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-      // Recognition runs during TTS for interruption support.
-      // classifyMicrophoneInput distinguishes genuine user speech from acoustic echo.
+      const now = Date.now();
+      const hasFinalResult = finalTranscript.trim().length > 0;
+      const acousticSnapshot = audioMonitorRef.current?.getSnapshot() || null;
+      const recentChunkTexts = getRecentChunkTexts(now);
+
+      // ── CASE: AIRA is actively speaking ─────────────────────────────────────
+      // Recognition runs during TTS for full-duplex interruption support.
+      // Dual-gate classification (AEC/adaptive VAD + linguistic echo matching +
+      // confirmation stability) prevents AIRA from interrupting herself.
       if (isSpeakingRef.current || (synthRef.current && synthRef.current.speaking)) {
-        const elapsed = Date.now() - chunkStartTimeRef.current;
+        const rawSinceSpeak = now - chunkStartTimeRef.current;
+        // Fallback: if a browser TTS voice never emits utterance.onstart within 1.2s,
+        // stop pinning elapsed at 0 so startup immunity cannot get stuck indefinitely.
+        const elapsed = chunkAudioStartedRef.current
+          ? rawSinceSpeak
+          : rawSinceSpeak > 1200
+          ? rawSinceSpeak
+          : 0;
         const classification = classifyMicrophoneInput({
           heardText: heardWords,
           activeSpokenChunk: activeSpeechChunkRef.current,
-          recentSpokenChunks: recentSpokenChunksRef.current,
+          recentSpokenChunks: recentChunkTexts,
           lastSpokenText: lastSpokenTextRef.current,
           isSpeaking: true,
           elapsedSinceChunkStartMs: elapsed,
+          acousticSnapshot,
         });
 
-        if (classification.isEcho) {
-          airaVoiceDebug("10. onresult classified as echo", { heardWords });
-          return; // Discard AIRA's own voice picked up by the microphone
+        // Freeze adaptive echo baseline while evaluating a non-echo candidate
+        // so a genuine loud user interruption cannot inflate the echo floor.
+        audioMonitorRef.current?.setFreezeEchoBaseline(
+          !classification.isEcho && classification.isInterruption
+        );
+
+        const decision = evaluateInterruptionCandidate({
+          candidateState: interruptionCandidateRef.current,
+          classification,
+          heardText: heardWords,
+          isFinal: hasFinalResult,
+          now,
+          acousticSnapshot,
+        });
+
+        if (classification.isEcho || !decision.confirm) {
+          airaVoiceDebug("10. onresult held/suppressed during TTS", {
+            heardWords,
+            isEcho: classification.isEcho,
+            classifyReason: classification.reason,
+            confirmReason: decision.reason,
+            aecEnabled: acousticSnapshot?.aecEnabled,
+            rms: acousticSnapshot?.rms,
+            echoBaseline: acousticSnapshot?.echoBaseline,
+          });
+          return; // Discard echo or wait for confirmation stability
         }
 
-        if (classification.isInterruption) {
-          // User genuinely interrupted â€” cancel TTS and process the utterance
-          airaVoiceDebug("10. onresult classified as interruption", { heardWords });
-          cancelActiveSpeech();
+        // Prevent duplicate interruption events for the same TTS session
+        const activeSessionId = currentSpeechSessionId.current;
+        if (interruptedSessionIdRef.current !== activeSessionId) {
+          interruptedSessionIdRef.current = activeSessionId;
+          interruptedUtteranceUntilRef.current =
+            now + (VOICE_CONFIG.delays.interruptionWindowMs || 3000);
+          airaVoiceDebug("10. onresult confirmed genuine interruption", {
+            heardWords,
+            classifyReason: classification.reason,
+            confirmReason: decision.reason,
+            aecEnabled: acousticSnapshot?.aecEnabled,
+            rms: acousticSnapshot?.rms,
+            echoBaseline: acousticSnapshot?.echoBaseline,
+          });
+          cancelActiveSpeech({ preserveMicBuffer: true });
           if (onInterruptRef.current) onInterruptRef.current();
           transitionState("interrupted");
-          // Fall through: let the result be accumulated and finalized below
         }
-      }
-
-      // â”€â”€ CASE: Post-TTS trailing echo window â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-      // Suppress acoustic echoes from reverb/speakers right after AIRA finishes.
-      const isWithinTrailingEchoWindow =
-        Date.now() - ttsFinishedTimestampRef.current <
-        (VOICE_CONFIG.delays.trailingEchoImmunityMs || 1500);
-      if (isWithinTrailingEchoWindow && lastSpokenTextRef.current) {
-        const isTrailingEcho = isEchoTranscript(
-          heardWords,
-          lastSpokenTextRef.current,
-          recentSpokenChunksRef.current
-        );
-        if (isTrailingEcho) {
-          airaVoiceDebug("10. onresult suppressed trailing TTS acoustic echo", { heardWords });
-          console.log("[AIRA Voice] Suppressed trailing TTS acoustic echo:", heardWords);
-          return;
+        // Fall through: preserve and finalize the interrupting user utterance
+      } else {
+        // ── CASE: Post-TTS trailing echo window ────────────────────────────────
+        // Suppress residual speaker reverb right after AIRA finishes naturally.
+        // Never suppress an ongoing confirmed user interruption utterance.
+        const isProtectedInterruption = now < interruptedUtteranceUntilRef.current;
+        const isWithinTrailingEchoWindow =
+          !isProtectedInterruption &&
+          now - ttsFinishedTimestampRef.current <
+            (VOICE_CONFIG.delays.trailingEchoImmunityMs || 1500);
+        if (isWithinTrailingEchoWindow && lastSpokenTextRef.current) {
+          const isTrailingEcho = isEchoTranscript(
+            heardWords,
+            lastSpokenTextRef.current,
+            recentChunkTexts,
+            { strictSingleWord: false }
+          );
+          if (isTrailingEcho) {
+            airaVoiceDebug("10. onresult suppressed trailing TTS acoustic echo", { heardWords });
+            console.log("[AIRA Voice] Suppressed trailing TTS acoustic echo:", heardWords);
+            return;
+          }
         }
       }
 
@@ -634,6 +742,19 @@ export function useVoice(onUserSpeak, onInterrupt) {
 
       console.warn(`[AIRA Voice] Recognition error: ${errType}`);
 
+      // Graceful fallback if OS/driver refuses concurrent getUserMedia + SpeechRecognition
+      if (
+        errType === "audio-capture" &&
+        audioMonitorRef.current?.isActive() &&
+        !audioConflictRetriedRef.current
+      ) {
+        audioConflictRetriedRef.current = true;
+        audioMonitorRef.current.disableForConflict();
+        isRecognitionRunningRef.current = false;
+        scheduleRestart(250, "audioCaptureConflictFallback");
+        return;
+      }
+
       if (
         errType === "not-allowed" ||
         errType === "service-not-allowed" ||
@@ -641,6 +762,7 @@ export function useVoice(onUserSpeak, onInterrupt) {
       ) {
         isRecognitionRunningRef.current = false;
         shouldBeListeningRef.current = false;
+        audioMonitorRef.current?.stop();
         transitionState("error", "Microphone access error");
         return;
       }
@@ -699,11 +821,8 @@ export function useVoice(onUserSpeak, onInterrupt) {
       // CASE A: User submitted a final utterance â€” processing or speaking is now in charge
       if (intentionalStopRef.current) return;
 
-      // CASE F: System is thinking or stopping â€” speak() will handle recognition resume
-      if (
-        voiceLifecycleStateRef.current === "thinking" ||
-        voiceLifecycleStateRef.current === "stopping"
-      ) {
+      // CASE F: System is thinking — speak() will handle recognition resume
+      if (voiceLifecycleStateRef.current === "thinking") {
         return;
       }
 
@@ -741,8 +860,7 @@ export function useVoice(onUserSpeak, onInterrupt) {
         !isUnmountedRef.current &&
         !isRecognitionRunningRef.current &&
         !isStartingRef.current &&
-        voiceLifecycleStateRef.current !== "thinking" &&
-        voiceLifecycleStateRef.current !== "stopping"
+        voiceLifecycleStateRef.current !== "thinking"
       ) {
         if (!restartTimerRef.current) {
           if (scheduleRestartRef.current) scheduleRestartRef.current(150, "watchdog");
@@ -750,16 +868,38 @@ export function useVoice(onUserSpeak, onInterrupt) {
       }
     }, 2000);
 
+    // Initialize low-latency AEC & adaptive VAD monitor (starts when user starts listening)
+    const monitor = createAudioMonitor({
+      debug: airaVoiceDebug,
+      onDeviceChange: ({ reason }) => {
+        if (
+          reason === "track_ended" &&
+          shouldBeListeningRef.current &&
+          !pausedByUserRef.current &&
+          !isUnmountedRef.current
+        ) {
+          // Seamlessly re-acquire AEC stream after speaker/headphone switch
+          monitor.start().catch(() => {});
+        }
+      },
+    });
+    audioMonitorRef.current = monitor;
+
     return () => {
       isUnmountedRef.current = true;
       shouldBeListeningRef.current = false;
       isRecognitionRunningRef.current = false;
       isStartingRef.current = false;
       currentSpeechSessionId.current += 1;
+      clearDrainTimers();
       clearMicBufferRef.current = null;
       clearTimeout(interimDebounceTimer);
       if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
       if (watchdogTimerRef.current) clearInterval(watchdogTimerRef.current);
+      if (audioMonitorRef.current) {
+        audioMonitorRef.current.dispose();
+        audioMonitorRef.current = null;
+      }
 
       try {
         recognition.abort();
@@ -774,7 +914,7 @@ export function useVoice(onUserSpeak, onInterrupt) {
         } catch (_) {}
       }
     };
-  }, [cancelActiveSpeech, scheduleRestart, startRecognition, stopRecognition, transitionState]);
+  }, [cancelActiveSpeech, clearDrainTimers, getRecentChunkTexts, scheduleRestart, startRecognition, stopRecognition, transitionState]);
 
   // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   // USER ACTIONS
@@ -803,6 +943,10 @@ export function useVoice(onUserSpeak, onInterrupt) {
       // It is called strictly inside recognition.onstart when the browser
       // confirms audio capture has actually begun, preventing false "LISTENING..." UI.
       startRecognition();
+
+      // Start persistent AEC/NS/AGC + adaptive VAD monitor in parallel (non-blocking).
+      // Never acquires & immediately stops a stream, avoiding Windows handle conflicts.
+      audioMonitorRef.current?.start().catch(() => {});
     },
     [transitionState, startRecognition]
   );
@@ -812,13 +956,16 @@ export function useVoice(onUserSpeak, onInterrupt) {
     shouldBeListeningRef.current = false;
     pausedByUserRef.current = true;
     intentionalStopRef.current = true;
+    interruptedUtteranceUntilRef.current = 0;
     if (restartTimerRef.current) {
       clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
+    resetInterruptionCandidate();
+    audioMonitorRef.current?.stop();
     transitionState("idle");
     stopRecognition(true, "stopListening");
-  }, [stopRecognition, transitionState]);
+  }, [resetInterruptionCandidate, stopRecognition, transitionState]);
 
   /**
    * toggleOrb â€” User interaction with VoiceOrb
@@ -872,6 +1019,10 @@ export function useVoice(onUserSpeak, onInterrupt) {
 
       // Set SPEAKING state BEFORE TTS starts so echo guard activates immediately
       isSpeakingRef.current = true;
+      chunkAudioStartedRef.current = false;
+      interruptedUtteranceUntilRef.current = 0;
+      resetInterruptionCandidate();
+      audioMonitorRef.current?.setSpeakingState(true, Date.now());
       transitionState("speaking");
 
       // Store in history for echo matching & "repeat that" command
@@ -882,6 +1033,7 @@ export function useVoice(onUserSpeak, onInterrupt) {
       const chunks = chunkSpeechText(text);
       if (chunks.length === 0) {
         isSpeakingRef.current = false;
+        audioMonitorRef.current?.setSpeakingState(false);
         transitionState("idle");
         if (onEnd) onEnd();
         return;
@@ -889,6 +1041,7 @@ export function useVoice(onUserSpeak, onInterrupt) {
 
       const speechSessionId = ++currentSpeechSessionId.current;
       let currentChunkIndex = 0;
+      let finalized = false;
 
       // Recognition stays running during TTS for interruption support.
       // If recognition died during the thinking phase, restart it now.
@@ -902,10 +1055,15 @@ export function useVoice(onUserSpeak, onInterrupt) {
       }
 
       const finalizeTtsCompletion = () => {
-        if (speechSessionId !== currentSpeechSessionId.current) return;
+        if (finalized || speechSessionId !== currentSpeechSessionId.current) return;
+        finalized = true;
+        clearDrainTimers();
         ttsFinishedTimestampRef.current = Date.now();
         isSpeakingRef.current = false;
+        chunkAudioStartedRef.current = false;
         activeSpeechChunkRef.current = "";
+        audioMonitorRef.current?.setSpeakingState(false);
+        resetInterruptionCandidate();
 
         // Clear accumulated microphone buffer captured while AIRA spoke
         if (clearMicBufferRef.current) {
@@ -936,19 +1094,20 @@ export function useVoice(onUserSpeak, onInterrupt) {
 
         if (currentChunkIndex >= chunks.length) {
           // Verify speech synthesis engine actually finished draining its audio buffer
+          clearDrainTimers();
           if (synthRef.current && synthRef.current.speaking) {
-            const checkSpeakingDone = setInterval(() => {
+            drainCheckIntervalRef.current = setInterval(() => {
               if (
                 !synthRef.current ||
                 !synthRef.current.speaking ||
                 speechSessionId !== currentSpeechSessionId.current
               ) {
-                clearInterval(checkSpeakingDone);
+                clearDrainTimers();
                 finalizeTtsCompletion();
               }
             }, 40);
-            setTimeout(() => {
-              clearInterval(checkSpeakingDone);
+            drainCheckTimeoutRef.current = setTimeout(() => {
+              clearDrainTimers();
               finalizeTtsCompletion();
             }, 800);
           } else {
@@ -960,12 +1119,15 @@ export function useVoice(onUserSpeak, onInterrupt) {
         const chunkText = chunks[currentChunkIndex];
         currentChunkIndex++;
 
+        const nowTs = Date.now();
+        const maxChunks = VOICE_CONFIG.interruption?.echoBufferMaxChunks || 8;
         activeSpeechChunkRef.current = chunkText;
         recentSpokenChunksRef.current = [
-          ...recentSpokenChunksRef.current.slice(-5),
-          chunkText,
+          ...recentSpokenChunksRef.current.slice(-(maxChunks - 1)),
+          { text: chunkText, ts: nowTs },
         ];
-        chunkStartTimeRef.current = Date.now();
+        chunkStartTimeRef.current = nowTs;
+        chunkAudioStartedRef.current = false;
 
         const utterance = new SpeechSynthesisUtterance(chunkText);
         const voice =
@@ -978,6 +1140,10 @@ export function useVoice(onUserSpeak, onInterrupt) {
 
         utterance.onstart = () => {
           if (speechSessionId === currentSpeechSessionId.current) {
+            const actualStart = Date.now();
+            chunkStartTimeRef.current = actualStart;
+            chunkAudioStartedRef.current = true;
+            audioMonitorRef.current?.markChunkStart(actualStart);
             isSpeakingRef.current = true;
             transitionState("speaking");
           }
@@ -1002,7 +1168,11 @@ export function useVoice(onUserSpeak, onInterrupt) {
           synthRef.current.speak(utterance);
         } catch (err) {
           console.warn("[AIRA Voice] Speak call failed:", err);
+          clearDrainTimers();
           isSpeakingRef.current = false;
+          chunkAudioStartedRef.current = false;
+          audioMonitorRef.current?.setSpeakingState(false);
+          resetInterruptionCandidate();
           transitionState("idle");
           if (!pausedByUserRef.current && shouldBeListeningRef.current) {
             startListening();
@@ -1024,6 +1194,8 @@ export function useVoice(onUserSpeak, onInterrupt) {
     [
       unlock,
       cancelActiveSpeech,
+      clearDrainTimers,
+      resetInterruptionCandidate,
       transitionState,
       speakingRate,
       scheduleRestart,

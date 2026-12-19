@@ -268,6 +268,10 @@ export default function Agent({ user }) {
     (transcript) => handleUserSpeakRef.current?.(transcript),
     () => handleUserInterruptRef.current?.()
   );
+  const voiceStateRef = useRef(voice.state);
+  useEffect(() => {
+    voiceStateRef.current = voice.state;
+  }, [voice.state]);
 
   const loadHistory = useCallback(async () => {
     if (user?.uid) {
@@ -708,6 +712,7 @@ export default function Agent({ user }) {
 
   const handleUserInterrupt = useCallback(() => {
     console.log("[Agent] Interruption handled -> cancelling in-flight request");
+    voiceStateRef.current = "interrupted";
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -723,7 +728,9 @@ export default function Agent({ user }) {
     if (!cleanTranscript) return;
 
     // Hard safety guard: Never process speech while AIRA is actively speaking
-    if (voice.state === "speaking") {
+    // Use ref so a synchronous interruption transitioning speaking -> interrupted -> thinking
+    // is never accidentally dropped by a stale React closure.
+    if (voiceStateRef.current === "speaking") {
       console.log("[Agent] Discarded speech input received while AIRA is speaking:", cleanTranscript);
       return;
     }
@@ -734,7 +741,7 @@ export default function Agent({ user }) {
     const normLast = (lastSubmittedTurnRef.current?.text || "").toLowerCase().replace(/[.,/#!$%^&*;:{}=\-_`~()?]/g, "").replace(/\s+/g, " ");
 
     const isDuplicateWithinWindow = normClean && normClean === normLast && (now - (lastSubmittedTurnRef.current?.timestamp || 0) < 1500);
-    const isDuplicateWhileBusy = normClean && normClean === normLast && (voice.state === "thinking" || voice.state === "speaking");
+    const isDuplicateWhileBusy = normClean && normClean === normLast && (voiceStateRef.current === "thinking" || voiceStateRef.current === "speaking");
 
     if (lastSubmittedTurnRef.current?.text && (isDuplicateWithinWindow || isDuplicateWhileBusy)) {
       console.log("[Agent] Suppressed rapid duplicate turn submission:", cleanTranscript);

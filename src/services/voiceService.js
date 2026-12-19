@@ -12,15 +12,119 @@ import { VOICE_CONFIG, matchVoiceCommand, INTERRUPTION_PHRASES } from "./voiceCo
 
 /**
  * Normalizes text for voice matching and comparison:
- * Lowercases, strips punctuation, normalizes whitespace.
+ * Lowercases, strips punctuation (including apostrophes), normalizes whitespace.
  */
 export function normalizeTranscript(text) {
   if (!text || typeof text !== "string") return "";
   return text
     .trim()
     .toLowerCase()
-    .replace(/[.,/#!$%^&*;:{}=\-_`~()?]/g, "")
-    .replace(/\s+/g, " ");
+    .replace(/['’]/g, "")
+    .replace(/[.,/#!$%^&*;:{}=\-_`~()?"<>|[\]\\]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const CONTRACTION_MAP = new Map([
+  ["heres", "here is"],
+  ["theres", "there is"],
+  ["thats", "that is"],
+  ["whats", "what is"],
+  ["whos", "who is"],
+  ["wheres", "where is"],
+  ["its", "it is"],
+  ["im", "i am"],
+  ["ive", "i have"],
+  ["ill", "i will"],
+  ["id", "i would"],
+  ["youre", "you are"],
+  ["youve", "you have"],
+  ["youll", "you will"],
+  ["were", "we are"],
+  ["weve", "we have"],
+  ["well", "we will"],
+  ["theyre", "they are"],
+  ["theyve", "they have"],
+  ["theyll", "they will"],
+  ["dont", "do not"],
+  ["doesnt", "does not"],
+  ["didnt", "did not"],
+  ["isnt", "is not"],
+  ["arent", "are not"],
+  ["wasnt", "was not"],
+  ["werent", "were not"],
+  ["cant", "cannot"],
+  ["cannot", "can not"],
+  ["wont", "will not"],
+  ["wouldnt", "would not"],
+  ["shouldnt", "should not"],
+  ["couldnt", "could not"],
+  ["lets", "let us"],
+  ["aint", "is not"],
+]);
+
+const AIRA_ECHO_ALIASES = new Set(["ira", "era", "eyra", "ayra", "aera", "area"]);
+
+/**
+ * Expands common contractions & normalizes known ASR variants for echo comparison
+ * so "here's how" matches "here is how" and "AIRA" matches "ira"/"era".
+ */
+function normalizeForEchoComparison(text) {
+  const norm = normalizeTranscript(text);
+  if (!norm) return "";
+  const expanded = [];
+  for (const w of norm.split(" ")) {
+    if (!w) continue;
+    if (AIRA_ECHO_ALIASES.has(w)) {
+      expanded.push("aira");
+      continue;
+    }
+    const mapped = CONTRACTION_MAP.get(w);
+    if (mapped) {
+      for (const part of mapped.split(" ")) expanded.push(part);
+    } else {
+      expanded.push(w);
+    }
+  }
+  return expanded.join(" ");
+}
+
+/**
+ * Bounded Levenshtein edit distance check for short ASR echo typos
+ * (e.g. "hairs" <-> "heres", "recursions" <-> "recursion", "clozure" <-> "closure").
+ */
+function isFuzzyWordMatch(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen < 4) return false;
+  const maxDist = maxLen >= 8 ? 2 : 1;
+  if (Math.abs(a.length - b.length) > maxDist) return false;
+
+  // Quick prefix/suffix bailout for common short non-matching words
+  if (maxDist === 1 && a[0] !== b[0] && a[a.length - 1] !== b[b.length - 1]) {
+    return false;
+  }
+
+  let prev = new Array(b.length + 1);
+  let curr = new Array(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return false;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[b.length] <= maxDist;
 }
 
 /**
@@ -35,130 +139,228 @@ function getTrigrams(str) {
   return trigrams;
 }
 
-function calculateTrigramSimilarity(s1, s2) {
-  if (!s1 || !s2) return 0;
-  const t1 = getTrigrams(s1);
-  const t2 = getTrigrams(s2);
+function calculateTrigramMetrics(heard, target) {
+  if (!heard || !target) return { jaccard: 0, containment: 0 };
+  const t1 = getTrigrams(heard);
+  const t2 = getTrigrams(target);
+  if (t1.size === 0 || t2.size === 0) return { jaccard: 0, containment: 0 };
   let intersect = 0;
   for (const tri of t1) {
     if (t2.has(tri)) intersect++;
   }
   const union = t1.size + t2.size - intersect;
-  return union > 0 ? intersect / union : 0;
+  return {
+    jaccard: union > 0 ? intersect / union : 0,
+    containment: intersect / t1.size,
+  };
+}
+
+/**
+ * Computes best sliding-window trigram similarity so a short echo snippet
+ * inside a long 240-char spoken chunk is NOT penalized by the chunk length.
+ */
+function calculateBestWindowTrigramSim(heard, target) {
+  if (!heard || !target) return { jaccard: 0, containment: 0 };
+  const heardWords = heard.split(" ").filter(Boolean);
+  const targetWords = target.split(" ").filter(Boolean);
+  if (heardWords.length === 0 || targetWords.length === 0) {
+    return { jaccard: 0, containment: 0 };
+  }
+
+  // Overall containment is unaffected by target length
+  const overall = calculateTrigramMetrics(heard, target);
+  if (targetWords.length <= heardWords.length + 2) {
+    return overall;
+  }
+
+  let bestJaccard = overall.jaccard;
+  let bestContainment = overall.containment;
+  const windowSize = heardWords.length + 1;
+
+  for (let i = 0; i <= targetWords.length - Math.min(windowSize, targetWords.length); i++) {
+    const win = targetWords.slice(i, i + windowSize).join(" ");
+    const m = calculateTrigramMetrics(heard, win);
+    if (m.jaccard > bestJaccard) bestJaccard = m.jaccard;
+    if (m.containment > bestContainment) bestContainment = m.containment;
+  }
+
+  return { jaccard: bestJaccard, containment: bestContainment };
+}
+
+/**
+ * Checks if a normalized phrase appears as a continuous or near-continuous
+ * subphrase inside any spoken text (active chunk, recent chunks, or full text).
+ */
+function matchesSpokenSubphrase(cleanedHeard, cleanFull, cleanChunks) {
+  if (!cleanedHeard) return false;
+  if (cleanChunks.some((chunk) => chunk.includes(cleanedHeard))) return true;
+  if (cleanFull && cleanFull.includes(cleanedHeard)) return true;
+  return false;
 }
 
 /**
  * Reusable Acoustic Echo Evaluator
- * 
+ *
  * Safely evaluates whether a heard transcript matches text recently spoken by AIRA.
- * Used during active speech and during the trailing post-TTS buffer window.
- * 
- * @param {string} transcript 
- * @param {string} lastSpokenText 
- * @param {string[]|string} spokenChunks 
+ * Uses contraction expansion, fuzzy edit-distance word matching, and sliding-window
+ * trigram similarity/containment.
+ *
+ * @param {string} transcript
+ * @param {string} lastSpokenText
+ * @param {string[]|string} spokenChunks
+ * @param {object} [options]
+ * @param {boolean} [options.strictSingleWord=false] - When true (active TTS), also matches fuzzy single-word echo mishears
+ * @param {boolean} [options.skipCommandFastPath=false] - When true, checks spoken text overlap even for command/interruption words
  * @returns {boolean}
  */
-export function isEchoTranscript(transcript, lastSpokenText = "", spokenChunks = []) {
+export function isEchoTranscript(transcript, lastSpokenText = "", spokenChunks = [], options = {}) {
   if (!transcript || typeof transcript !== "string") return false;
+
+  const { strictSingleWord = false, skipCommandFastPath = false } = options;
 
   const cleanedHeard = normalizeTranscript(transcript);
   if (!cleanedHeard || cleanedHeard.length < VOICE_CONFIG.noiseFilter.minNonCommandLength) {
     return true; // Noise click or empty fragment
   }
 
-  // Fast-path: Explicit voice command is NEVER echo
-  if (matchVoiceCommand(cleanedHeard)) {
+  // Fast-path: Explicit standalone voice command is NEVER echo (unless verifying active-chunk self-echo)
+  if (!skipCommandFastPath && matchVoiceCommand(cleanedHeard)) {
     return false;
   }
 
-  // Fast-path: Known interruption phrase or prefix is NEVER echo
-  const isInterruption = (INTERRUPTION_PHRASES || []).some(
-    (phrase) => cleanedHeard === phrase || cleanedHeard.startsWith(phrase + " ") || cleanedHeard.startsWith(phrase + ",")
-  );
-  if (isInterruption) {
-    return false;
+  // Fast-path: Known interruption phrase or prefix is NEVER echo (unless verifying active-chunk self-echo)
+  if (!skipCommandFastPath) {
+    const isInterruption = (INTERRUPTION_PHRASES || []).some(
+      (phrase) => cleanedHeard === phrase || cleanedHeard.startsWith(phrase + " ") || cleanedHeard.startsWith(phrase + ",")
+    );
+    if (isInterruption) {
+      return false;
+    }
   }
 
-  // Combine spoken texts
-  const cleanFull = normalizeTranscript(lastSpokenText);
-  const cleanChunks = (Array.isArray(spokenChunks) ? spokenChunks : [spokenChunks])
+  const expandedHeard = normalizeForEchoComparison(cleanedHeard);
+  const rawFull = normalizeTranscript(lastSpokenText);
+  const expandedFull = normalizeForEchoComparison(lastSpokenText);
+
+  const rawChunks = (Array.isArray(spokenChunks) ? spokenChunks : [spokenChunks])
     .filter(Boolean)
     .map(normalizeTranscript)
     .filter(Boolean);
+  const expandedChunks = rawChunks.map(normalizeForEchoComparison).filter(Boolean);
 
-  if (!cleanFull && cleanChunks.length === 0) {
+  if (!rawFull && rawChunks.length === 0) {
     return false;
   }
 
-  const heardWords = cleanedHeard.split(" ").filter(Boolean);
+  const heardWords = expandedHeard.split(" ").filter(Boolean);
   if (heardWords.length === 0) return true;
 
-  // Token overlap calculation against spoken text
-  const allSpokenWords = new Set(
-    cleanFull.split(" ").concat(cleanChunks.flatMap((c) => c.split(" "))).filter(Boolean)
+  // Build vocabulary from raw + expanded spoken text (deduped)
+  const spokenWordList = Array.from(
+    new Set(
+      rawFull
+        .split(" ")
+        .concat(expandedFull.split(" "))
+        .concat(rawChunks.flatMap((c) => c.split(" ")))
+        .concat(expandedChunks.flatMap((c) => c.split(" ")))
+        .filter(Boolean)
+    )
   );
+  const allSpokenWords = new Set(spokenWordList);
 
-  // Single-word transcript:
-  // A single word is only an echo if the assistant's chunk was literally just that single word
-  // (e.g. AIRA said "Understood." or "Okay."). It must NEVER suppress genuine single-word answers
-  // (e.g. "Java", "Python", "React", "Yes", "No") when answering questions.
+  const wordMatchesSpoken = (word) => {
+    if (allSpokenWords.has(word)) return true;
+    if (word.length >= 4 && spokenWordList.some((sw) => isFuzzyWordMatch(word, sw))) {
+      return true;
+    }
+    return false;
+  };
+
+  // Single-word transcript
   if (heardWords.length === 1) {
-    if (cleanChunks.some((chunk) => chunk === cleanedHeard) || cleanFull === cleanedHeard) {
+    const singleRaw = cleanedHeard;
+    const singleExp = heardWords[0];
+    if (
+      rawChunks.some((chunk) => chunk === singleRaw) ||
+      rawFull === singleRaw ||
+      expandedChunks.some((chunk) => chunk === singleExp)
+    ) {
       return true;
     }
-    if (allSpokenWords.has(cleanedHeard)) {
+    if (allSpokenWords.has(singleRaw) || allSpokenWords.has(singleExp)) {
       return true;
     }
-    if (cleanedHeard.length >= 4 && cleanFull.includes(cleanedHeard)) {
+    if (singleRaw.length >= 4 && rawFull.includes(singleRaw)) {
+      return true;
+    }
+    // During active TTS only, suppress single-word fuzzy ASR mishears (e.g. "hairs" for "heres")
+    if (strictSingleWord && (wordMatchesSpoken(singleRaw) || wordMatchesSpoken(singleExp))) {
       return true;
     }
     return false;
   }
 
-  let matchCount = 0;
-  for (const word of heardWords) {
-    if (allSpokenWords.has(word)) matchCount++;
+  // Exact or contraction-expanded subphrase match (works for 2+ words)
+  if (
+    matchesSpokenSubphrase(cleanedHeard, rawFull, rawChunks) ||
+    matchesSpokenSubphrase(expandedHeard, expandedFull, expandedChunks)
+  ) {
+    return true;
   }
-  const tokenOverlap = matchCount / heardWords.length;
+
+  // Exact & fuzzy token overlap calculation
+  let exactMatches = 0;
+  let fuzzyMatches = 0;
+  for (const word of heardWords) {
+    if (allSpokenWords.has(word)) {
+      exactMatches++;
+      fuzzyMatches++;
+    } else if (wordMatchesSpoken(word)) {
+      fuzzyMatches++;
+    }
+  }
+  const exactOverlap = exactMatches / heardWords.length;
+  const fuzzyOverlap = fuzzyMatches / heardWords.length;
+
+  // Best sliding-window trigram metrics across recent chunks & full text
+  let maxJaccard = 0;
+  let maxContainment = 0;
+  for (const chunk of expandedChunks) {
+    const m = calculateBestWindowTrigramSim(expandedHeard, chunk);
+    if (m.jaccard > maxJaccard) maxJaccard = m.jaccard;
+    if (m.containment > maxContainment) maxContainment = m.containment;
+  }
+  if (expandedFull) {
+    const m = calculateBestWindowTrigramSim(expandedHeard, expandedFull);
+    if (m.jaccard > maxJaccard) maxJaccard = m.jaccard;
+    if (m.containment > maxContainment) maxContainment = m.containment;
+  }
 
   // Two-word phrase:
-  // Must be an exact subphrase of a recent chunk with 100% token overlap to be echo.
   if (heardWords.length === 2) {
-    const isExactSubphraseInChunks = cleanChunks.some(
-      (chunk) => chunk.includes(cleanedHeard) && cleanedHeard.length >= 8
-    );
-    return isExactSubphraseInChunks && tokenOverlap === 1.0;
+    if (fuzzyOverlap === 1.0 && (exactOverlap >= 0.5 || maxContainment >= 0.65)) {
+      return true;
+    }
+    if (maxJaccard >= 0.58 || (exactOverlap >= 0.5 && maxContainment >= 0.72)) {
+      return true;
+    }
+    return false;
   }
 
   // Three or more words (heardWords.length >= 3):
-  // A. Exact continuous subphrase matching
-  const isPhraseInChunks = cleanChunks.some((chunk) => chunk.includes(cleanedHeard));
-  const isPhraseInFull = cleanFull && cleanFull.includes(cleanedHeard) && cleanedHeard.length >= 12;
-  if (isPhraseInChunks || isPhraseInFull) {
+  // A. High exact token overlap (>= 65%) or very high fuzzy overlap (>= 75%)
+  if (exactOverlap >= 0.65 || fuzzyOverlap >= 0.75) {
     return true;
   }
 
-  // B. High token overlap (>= 70%)
-  if (tokenOverlap >= 0.70) {
+  // B. Sliding-window trigram containment / similarity (handles ASR distortion & room reverb)
+  if (maxContainment >= 0.68 && fuzzyOverlap >= 0.34) {
     return true;
   }
-
-  // C. Combined Token Overlap (45%+) + Trigram Similarity (ASR phonetic variation)
-  let maxTrigramSim = 0;
-  for (const chunk of cleanChunks) {
-    const sim = calculateTrigramSimilarity(cleanedHeard, chunk);
-    if (sim > maxTrigramSim) maxTrigramSim = sim;
-  }
-  if (cleanFull) {
-    const fullSim = calculateTrigramSimilarity(cleanedHeard, cleanFull);
-    if (fullSim > maxTrigramSim) maxTrigramSim = fullSim;
-  }
-
-  if (tokenOverlap >= 0.45 && maxTrigramSim >= 0.35) {
+  if (maxJaccard >= 0.50) {
     return true;
   }
-
-  if (maxTrigramSim >= 0.75) {
+  if (fuzzyOverlap >= 0.45 && maxJaccard >= 0.35) {
     return true;
   }
 
@@ -166,10 +368,46 @@ export function isEchoTranscript(transcript, lastSpokenText = "", spokenChunks =
 }
 
 /**
+ * Checks whether an interruption phrase/command appears verbatim inside what
+ * AIRA herself is actively saying (prevents AIRA from interrupting herself
+ * when saying "Actually, ...", "Wait until...", "Stop and think...", etc.).
+ */
+function isPhraseEchoedFromAssistant(cleanedHeard, activeSpokenChunk, recentSpokenChunks, lastSpokenText) {
+  if (!cleanedHeard) return false;
+  const activeNorm = normalizeTranscript(activeSpokenChunk);
+  const activeExp = normalizeForEchoComparison(activeSpokenChunk);
+  const heardExp = normalizeForEchoComparison(cleanedHeard);
+  const heardWords = cleanedHeard.split(" ").filter(Boolean);
+
+  // If the user says a multi-word sentence starting with "actually"/"wait"/"stop"/"listen",
+  // verify it isn't literally a subphrase of AIRA's active or recent speech.
+  if (heardWords.length >= 2) {
+    return isEchoTranscript(cleanedHeard, lastSpokenText, [activeSpokenChunk, ...(recentSpokenChunks || [])], {
+      strictSingleWord: true,
+      skipCommandFastPath: true,
+    });
+  }
+
+  // Single-word command (e.g. "wait", "stop"):
+  // Only treat as echo if AIRA's active chunk literally contains that exact word right now.
+  if (heardWords.length === 1 && (activeNorm || activeExp)) {
+    const activeWords = new Set(
+      (activeNorm + " " + activeExp).split(" ").filter(Boolean)
+    );
+    if (activeWords.has(cleanedHeard) || activeWords.has(heardExp)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Multi-layer Acoustic Echo vs User Interruption Classifier
- * 
+ *
  * Prevents AIRA from interpreting her own speaker audio as user speech
  * while ensuring instant, sensitive detection when the user actually speaks or commands.
+ * Optionally incorporates live AEC / adaptive-VAD snapshot from audioMonitor.
  */
 export function classifyMicrophoneInput({
   heardText,
@@ -177,46 +415,315 @@ export function classifyMicrophoneInput({
   recentSpokenChunks = [],
   lastSpokenText,
   isSpeaking,
-  elapsedSinceChunkStartMs
+  elapsedSinceChunkStartMs,
+  acousticSnapshot = null,
 }) {
   if (!isSpeaking) {
-    return { isEcho: false, isInterruption: false, reason: "assistant_silent" };
+    return {
+      isEcho: false,
+      isInterruption: false,
+      priority: "none",
+      reason: "assistant_silent",
+    };
   }
 
   const cleanedHeard = normalizeTranscript(heardText);
   if (!cleanedHeard || cleanedHeard.length < VOICE_CONFIG.noiseFilter.minNonCommandLength) {
-    return { isEcho: true, isInterruption: false, reason: "noise_or_too_short" };
+    return {
+      isEcho: true,
+      isInterruption: false,
+      priority: "none",
+      reason: "noise_or_too_short",
+    };
   }
 
-  // 1. High-priority voice command match (e.g. "stop", "wait", "repeat that")
+  const chunksToCheck = [
+    activeSpokenChunk,
+    ...(Array.isArray(recentSpokenChunks) ? recentSpokenChunks : []),
+  ].filter(Boolean);
+
+  const hasStrongAcousticBargeIn = Boolean(
+    acousticSnapshot?.active &&
+      acousticSnapshot.isAboveEchoThreshold &&
+      (acousticSnapshot.aboveEchoDurationMs || 0) >= (VOICE_CONFIG.vad.sustainedVoiceMs || 120)
+  );
+
+  // 1. Audio startup immunity window (measured from actual utterance.onstart)
+  const startupImmunityMs = VOICE_CONFIG.delays.ttsStartupImmunityMs || 280;
+  if (
+    elapsedSinceChunkStartMs !== undefined &&
+    elapsedSinceChunkStartMs < startupImmunityMs &&
+    !hasStrongAcousticBargeIn
+  ) {
+    // Allow explicit standalone stop/wait only if NOT echoed from AIRA's active chunk
+    const earlyCmd = matchVoiceCommand(cleanedHeard);
+    if (
+      earlyCmd &&
+      !isPhraseEchoedFromAssistant(cleanedHeard, activeSpokenChunk, recentSpokenChunks, lastSpokenText)
+    ) {
+      return {
+        isEcho: false,
+        isInterruption: true,
+        priority: "command",
+        reason: `voice_command_${earlyCmd}`,
+        command: earlyCmd,
+      };
+    }
+    return {
+      isEcho: true,
+      isInterruption: false,
+      priority: "none",
+      reason: "tts_startup_immunity",
+    };
+  }
+
+  // 2. High-priority standalone voice command match (e.g. "stop", "wait", "repeat that")
+  // Guarded against AIRA echoing her own sentence containing that word unless energy proves barge-in.
   const matchedCmd = matchVoiceCommand(cleanedHeard);
   if (matchedCmd) {
-    return { isEcho: false, isInterruption: true, reason: `voice_command_${matchedCmd}`, command: matchedCmd };
+    const cmdEchoed = isPhraseEchoedFromAssistant(
+      cleanedHeard,
+      activeSpokenChunk,
+      recentSpokenChunks,
+      lastSpokenText
+    );
+    if (!cmdEchoed || hasStrongAcousticBargeIn) {
+      return {
+        isEcho: false,
+        isInterruption: true,
+        priority: "command",
+        reason: `voice_command_${matchedCmd}`,
+        command: matchedCmd,
+      };
+    }
+    return {
+      isEcho: true,
+      isInterruption: false,
+      priority: "none",
+      reason: "command_word_echoed_from_assistant",
+    };
   }
 
-  // 2. Interruption phrase fast-path (e.g. "wait", "actually explain in Java instead")
+  // 3. Interruption phrase prefix (e.g. "wait explain in Java", "actually I meant Python")
+  // Guarded so AIRA saying "Actually, in JavaScript..." does NOT interrupt herself!
   const isInterruptionPhrase = (INTERRUPTION_PHRASES || []).some(
-    (phrase) => cleanedHeard === phrase || cleanedHeard.startsWith(phrase + " ") || cleanedHeard.startsWith(phrase + ",")
+    (phrase) =>
+      cleanedHeard === phrase ||
+      cleanedHeard.startsWith(phrase + " ") ||
+      cleanedHeard.startsWith(phrase + ",")
   );
   if (isInterruptionPhrase) {
-    return { isEcho: false, isInterruption: true, reason: "interruption_keyword" };
+    const phraseEchoed = isPhraseEchoedFromAssistant(
+      cleanedHeard,
+      activeSpokenChunk,
+      recentSpokenChunks,
+      lastSpokenText
+    );
+    if (!phraseEchoed || hasStrongAcousticBargeIn) {
+      return {
+        isEcho: false,
+        isInterruption: true,
+        priority: hasStrongAcousticBargeIn ? "high" : "keyword",
+        reason: "interruption_keyword",
+      };
+    }
+    return {
+      isEcho: true,
+      isInterruption: false,
+      priority: "none",
+      reason: "interruption_phrase_echoed_from_assistant",
+    };
   }
 
-  // 3. Audio startup immunity window (first 150ms of any TTS chunk)
-  if (elapsedSinceChunkStartMs !== undefined && elapsedSinceChunkStartMs < 150) {
-    return { isEcho: true, isInterruption: false, reason: "tts_startup_immunity" };
-  }
-
-  // 4. Multi-layer echo detection
-  const chunksToCheck = [activeSpokenChunk, ...(Array.isArray(recentSpokenChunks) ? recentSpokenChunks : [])].filter(Boolean);
-  const isEcho = isEchoTranscript(cleanedHeard, lastSpokenText, chunksToCheck);
+  // 4. Multi-layer acoustic/linguistic echo detection
+  const isEcho = isEchoTranscript(cleanedHeard, lastSpokenText, chunksToCheck, {
+    strictSingleWord: true,
+  });
 
   if (isEcho) {
-    return { isEcho: true, isInterruption: false, reason: "acoustic_echo_detected" };
+    // Allow genuine user talking over AIRA with identical words ONLY with very strong sustained barge-in
+    if (
+      hasStrongAcousticBargeIn &&
+      acousticSnapshot.energyRatioOverEcho >=
+        (acousticSnapshot.aecEnabled ? 2.6 : 3.2) &&
+      cleanedHeard.split(" ").filter(Boolean).length >= 2
+    ) {
+      return {
+        isEcho: false,
+        isInterruption: true,
+        priority: "high",
+        reason: "strong_acoustic_barge_in",
+      };
+    }
+    return {
+      isEcho: true,
+      isInterruption: false,
+      priority: "none",
+      reason: "acoustic_echo_detected",
+    };
   }
 
-  // 5. Otherwise, genuine user interruption
-  return { isEcho: false, isInterruption: true, reason: "distinct_user_speech" };
+  // 5. Distinct non-echo speech candidate (subject to confirmation gate in evaluateInterruptionCandidate)
+  return {
+    isEcho: false,
+    isInterruption: true,
+    priority: hasStrongAcousticBargeIn ? "high" : "normal",
+    reason: hasStrongAcousticBargeIn
+      ? "distinct_user_speech_with_acoustic_barge_in"
+      : "distinct_user_speech",
+  };
+}
+
+/**
+ * Pure initializer for multi-stage interruption confirmation state.
+ */
+export function createInterruptionCandidateState() {
+  return {
+    firstSeenAt: 0,
+    lastSeenAt: 0,
+    firstText: "",
+    lastText: "",
+    hitCount: 0,
+  };
+}
+
+/**
+ * Multi-Stage Interruption Confirmation Gate
+ *
+ * Prevents a single flaky interim ASR guess (e.g. Chrome briefly hearing "hairs"
+ * before correcting to "here's") from prematurely cancelling AIRA's TTS, while
+ * keeping genuine user interruptions fast and natural.
+ *
+ * Mutates and returns decision: { confirm: boolean, reason: string }
+ */
+export function evaluateInterruptionCandidate({
+  candidateState,
+  classification,
+  heardText,
+  isFinal = false,
+  now = Date.now(),
+  acousticSnapshot = null,
+}) {
+  if (!classification || classification.isEcho || !classification.isInterruption) {
+    // Reset candidate whenever ASR stabilizes back to echo or noise
+    candidateState.firstSeenAt = 0;
+    candidateState.lastSeenAt = 0;
+    candidateState.firstText = "";
+    candidateState.lastText = "";
+    candidateState.hitCount = 0;
+    return { confirm: false, reason: classification?.reason || "not_interruption" };
+  }
+
+  const cfg = VOICE_CONFIG.interruption;
+  const cleaned = normalizeTranscript(heardText);
+  const words = cleaned.split(" ").filter(Boolean);
+  const wordCount = words.length;
+  const aecActive = Boolean(acousticSnapshot?.active && acousticSnapshot.aecEnabled === true);
+  const monitorActive = Boolean(acousticSnapshot?.active);
+
+  // Reset stale candidate
+  if (
+    candidateState.lastSeenAt > 0 &&
+    now - candidateState.lastSeenAt > (cfg.candidateStaleMs || 900)
+  ) {
+    candidateState.firstSeenAt = 0;
+    candidateState.lastSeenAt = 0;
+    candidateState.firstText = "";
+    candidateState.lastText = "";
+    candidateState.hitCount = 0;
+  }
+
+  if (candidateState.firstSeenAt === 0) {
+    candidateState.firstSeenAt = now;
+    candidateState.firstText = cleaned;
+    candidateState.hitCount = 1;
+  } else if (cleaned !== candidateState.lastText || now - candidateState.lastSeenAt >= 80) {
+    candidateState.hitCount += 1;
+  }
+  candidateState.lastSeenAt = now;
+  candidateState.lastText = cleaned;
+
+  const elapsedMs = now - candidateState.firstSeenAt;
+  const confirmDurationMs = aecActive
+    ? cfg.confirmDurationWithAecMs || 220
+    : cfg.confirmDurationNoAecMs || 360;
+  const minStableHits = aecActive
+    ? cfg.minStableHitsWithAec || 2
+    : cfg.minStableHitsNoAec || 3;
+
+  // Tier 1: High-priority explicit standalone voice command (not echoed from AIRA)
+  if (classification.priority === "command") {
+    // If monitor is active and shows virtually no voice-band energy at all, require a quick confirmation
+    if (monitorActive && !aecActive && !acousticSnapshot.isVoiceEnergy && !isFinal) {
+      if (elapsedMs >= 160 || candidateState.hitCount >= 2) {
+        return { confirm: true, reason: "command_confirmed_after_brief_check" };
+      }
+      return { confirm: false, reason: "command_awaiting_voice_energy" };
+    }
+    return { confirm: true, reason: classification.reason };
+  }
+
+  // Tier 1b: Strong sustained acoustic barge-in + distinct speech
+  if (classification.priority === "high") {
+    if (wordCount >= 2 || isFinal || elapsedMs >= 120) {
+      return { confirm: true, reason: "confirmed_acoustic_barge_in" };
+    }
+    return { confirm: false, reason: "awaiting_second_word_or_duration" };
+  }
+
+  // Tier 1c: Interruption keyword prefix ("wait ...", "actually ...", "hold on ...")
+  if (classification.priority === "keyword") {
+    if (isFinal) {
+      return { confirm: true, reason: "keyword_final_confirmed" };
+    }
+    if (wordCount >= 2 && (aecActive || elapsedMs >= 150 || candidateState.hitCount >= 2)) {
+      return { confirm: true, reason: "keyword_phrase_confirmed" };
+    }
+    if (elapsedMs >= confirmDurationMs) {
+      return { confirm: true, reason: "keyword_duration_confirmed" };
+    }
+    return { confirm: false, reason: "keyword_awaiting_confirmation" };
+  }
+
+  // Tier 2: Finalized distinct utterance
+  if (isFinal) {
+    // A single non-command final word without AEC/energy confirmation is often a speaker echo typo
+    if (wordCount === 1 && monitorActive && !acousticSnapshot.isAboveEchoThreshold && !aecActive) {
+      return { confirm: false, reason: "single_final_word_below_echo_threshold" };
+    }
+    if (wordCount >= 2 || aecActive || !monitorActive) {
+      return { confirm: true, reason: "final_distinct_utterance_confirmed" };
+    }
+    return { confirm: false, reason: "final_utterance_needs_more_evidence" };
+  }
+
+  // Tier 2b: Interim distinct speech — require stability (duration + words / hits)
+  // Without AEC and without an acoustic spike, require >= 2 distinct words so a single misheard
+  // syllable from laptop speakers can never kill AIRA's sentence.
+  if (!aecActive && !acousticSnapshot?.isAboveEchoThreshold && wordCount < (cfg.minDistinctWordsNoAec || 2)) {
+    return { confirm: false, reason: "interim_single_word_unconfirmed_no_aec" };
+  }
+
+  // If acoustic monitor is active and shows energy is NOT even voice-band-like, wait longer
+  if (monitorActive && !acousticSnapshot.isVoiceEnergy && !acousticSnapshot.isAboveEchoThreshold) {
+    if (wordCount >= 3 && candidateState.hitCount >= minStableHits && elapsedMs >= confirmDurationMs) {
+      return { confirm: true, reason: "interim_linguistic_override_confirmed" };
+    }
+    return { confirm: false, reason: "interim_awaiting_voice_energy" };
+  }
+
+  if (
+    wordCount >= 2 &&
+    (candidateState.hitCount >= minStableHits || elapsedMs >= confirmDurationMs)
+  ) {
+    return { confirm: true, reason: "interim_multi_word_confirmed" };
+  }
+
+  if (elapsedMs >= confirmDurationMs && candidateState.hitCount >= 2 && wordCount >= 1) {
+    return { confirm: true, reason: "interim_duration_and_hits_confirmed" };
+  }
+
+  return { confirm: false, reason: "interim_awaiting_confirmation" };
 }
 
 /**

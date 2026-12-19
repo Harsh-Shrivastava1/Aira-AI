@@ -41,8 +41,53 @@ export const VOICE_CONFIG = {
     postSpeakListenDelayMs: 200, // Small gap after speech ends before auto-opening mic
     recoveryBackoffMs: 600,  // Wait time before retrying a recoverable speech/network failure
     networkBackoffMs: 1000,  // Backoff for network/service recognition errors
+    ttsStartupImmunityMs: 280, // Startup immunity measured from actual utterance.onstart
     trailingEchoImmunityMs: 1500, // Trailing post-TTS echo suppression window
     duplicateTurnWindowMs: 1500, // Idempotency turn deduplication window
+    interruptionWindowMs: 3000, // Grace window protecting an active user interruption utterance
+  },
+
+  // Acoustic Echo Cancellation & Microphone Capture constraints
+  // Passed with { ideal: ... } so browsers/hardware without a capability fall back gracefully.
+  aec: {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+    latencyHint: "interactive",
+    sampleIntervalMs: 30,    // Low-CPU polling interval for AnalyserNode energy frames
+    fftSize: 512,            // Small FFT (~10ms @ 48kHz) for low latency & voice-band slicing
+    voiceBandMinHz: 250,     // Lower bound of human speech band (filters fan hum)
+    voiceBandMaxHz: 3400,    // Upper bound of human speech band (filters hiss/clicks)
+  },
+
+  // Adaptive Voice Activity Detection (VAD) & residual echo suppression thresholds
+  vad: {
+    minNoiseFloor: 0.004,         // Minimum ambient floor baseline (prevents division spikes)
+    minVoiceRms: 0.014,           // Minimum RMS energy considered possible speech
+    noiseFloorMultiplier: 2.2,    // RMS must exceed noiseFloor * multiplier when silent
+    minVoiceBandRatio: 0.30,      // Fraction of FFT energy expected in 250–3400 Hz speech band
+    echoThresholdMultiplierWithAec: 1.75,   // Barge-in energy ratio over echo baseline when AEC is active
+    echoThresholdMultiplierNoAec: 2.35,     // Stricter ratio when hardware/browser AEC is unavailable
+    minEchoBargeInRmsWithAec: 0.028,        // Minimum RMS for acoustic barge-in with AEC
+    minEchoBargeInRmsNoAec: 0.055,          // Minimum RMS for acoustic barge-in without AEC
+    sustainedVoiceMs: 120,        // Continuous above-echo energy required to avoid transient pops/coughs
+    noiseAlpha: 0.08,             // Smoothing for ambient noise floor while silent
+    echoAttackAlpha: 0.09,        // Slow attack so loud user barge-in doesn't inflate echo floor
+    echoDecayAlpha: 0.25,         // Faster decay so speaker -> headphone switches adapt quickly
+    echoPeakDecay: 0.94,          // Per-sample decay factor for recent echo peak tracking
+  },
+
+  // Multi-stage interruption confirmation (prevents flaky single-word ASR mishears)
+  interruption: {
+    confirmDurationWithAecMs: 220,  // Interim confirmation window when AEC is active
+    confirmDurationNoAecMs: 360,    // Stricter confirmation window without AEC
+    minStableHitsWithAec: 2,        // Consecutive non-echo interim hits to confirm
+    minStableHitsNoAec: 3,          // Consecutive non-echo interim hits without AEC
+    minDistinctWordsNoAec: 2,       // Minimum non-echo words when AEC is unavailable & no energy spike
+    candidateStaleMs: 900,          // Reset unconfirmed candidate after inactivity
+    echoBufferMaxChunks: 8,         // Recent spoken chunks retained for echo correlation
+    echoBufferMaxAgeMs: 12000,      // Max age of chunks retained for echo matching
   },
 
   // Voice synthesis chunking for long responses
